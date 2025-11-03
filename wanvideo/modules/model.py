@@ -12,12 +12,14 @@ try:
 except:
     pass
 
-from .attention import attention
+from .attention import attention, sparse_shot_attention
+from .shot_utils import build_cross_attention_mask, build_shot_indices, labels_to_cuts, normalize_smooth_windows
 import numpy as np
 from tqdm import tqdm
 import gc
 
 from ...utils import log, get_module_memory_mb
+from ...custom_linear import CustomLinear
 from ...cache_methods.cache_methods import TeaCacheState, MagCacheState, EasyCacheState, relative_l1_distance
 from ...multitalk.multitalk import get_attn_map_with_target
 from ...echoshot.echoshot import rope_apply_z, rope_apply_c, rope_apply_echoshot
@@ -485,7 +487,17 @@ class WanSelfAttention(nn.Module):
         v = (self.v(x) + self.v_loras(x)).view(b, s, n, d)
         return q, k, v
 
-    def forward(self, q, k, v, seq_lens, lynx_ref_feature=None, lynx_ref_scale=1.0, attention_mode_override=None):
+    def forward(
+        self,
+        q,
+        k,
+        v,
+        seq_lens,
+        lynx_ref_feature=None,
+        lynx_ref_scale=1.0,
+        attention_mode_override=None,
+        shot_config=None,
+    ):
         r"""
         Args:
             x(Tensor): Shape [B, L, num_heads, C / num_heads]
@@ -500,7 +512,42 @@ class WanSelfAttention(nn.Module):
         if self.ref_adapter is not None and lynx_ref_feature is not None:
             ref_x = self.ref_adapter(self, q, lynx_ref_feature)
 
-        x = attention(q, k, v, k_lens=seq_lens, attention_mode=attention_mode)
+        use_shot_attention = False
+        if shot_config is not None:
+            indices = shot_config.get("indices")
+            per_g = shot_config.get("global_tokens", 0)
+            mode = shot_config.get("mode", "firstk")
+            backend = (shot_config.get("backend") or "full") if shot_config else "full"
+            backend = backend.lower()
+            backend = {
+                "sparse_flash": "sparse_flash_attn",
+                "flash": "sparse_flash_attn",
+                "sparse": "sparse_fallback",
+                "dense": "full",
+            }.get(backend, backend)
+            prefix_tokens = int(shot_config.get("prefix_tokens", 0) or 0)
+            if backend == "full":
+                use_shot_attention = False
+            elif backend in {"sparse_flash_attn", "sparse_fallback"} and indices is not None and (per_g > 0 or prefix_tokens > 0):
+                x = sparse_shot_attention(
+                    q,
+                    k,
+                    v,
+                    shot_latent_indices=indices,
+                    num_heads=self.num_heads,
+                    per_g=per_g,
+                    mode=mode,
+                    backend=backend,
+                    attention_mode=attention_mode,
+                    prefix_tokens=prefix_tokens,
+                    smooth_windows=shot_config.get("smooth_windows"),
+                )
+                use_shot_attention = True
+            else:
+                raise ValueError(f"Unsupported shot attention backend '{backend}'.")
+
+        if not use_shot_attention:
+            x = attention(q, k, v, k_lens=seq_lens, attention_mode=attention_mode)
 
         if self.ref_adapter is not None and lynx_ref_feature is not None:
             x = x.add(ref_x, alpha=lynx_ref_scale)
@@ -548,7 +595,8 @@ class WanSelfAttention(nn.Module):
         return x, x_ref_attn_map
     
     
-    def forward_split(self, q, k, v, seq_lens, grid_sizes, seq_chunks):
+    def forward_split(self, q, k, v, seq_lens, grid_sizes, freqs,
+                      seq_chunks=1, current_step=0, video_attention_split_steps=None):
         r"""
         Args:
             x(Tensor): Shape [B, L, num_heads, C / num_heads]
@@ -557,37 +605,55 @@ class WanSelfAttention(nn.Module):
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
         """
 
-        # Split by frames if multiple prompts are provided
-        frames, height, width = grid_sizes[0]
-        tokens_per_frame = height * width
-        
-        seq_chunks_tensor = torch.tensor(seq_chunks, device=q.device, dtype=frames.dtype)
-        actual_chunks = torch.minimum(seq_chunks_tensor, frames)
-        base_frames_per_chunk = frames // actual_chunks
-        extra_frames = frames % actual_chunks
+        if video_attention_split_steps is None:
+            video_attention_split_steps = []
 
-        chunk_indices = torch.arange(actual_chunks, device=q.device)
-        chunk_sizes = base_frames_per_chunk + (chunk_indices < extra_frames)
-        chunk_starts = torch.cumsum(torch.cat([torch.zeros(1, device=q.device, dtype=torch.long), chunk_sizes[:-1]]), dim=0)
-        chunk_ends = chunk_starts + chunk_sizes
+        if seq_chunks > 1 and current_step in video_attention_split_steps:
+            outputs = []
+            frames, height, width = grid_sizes[0]
+            tokens_per_frame = height * width
 
-        outputs = []
-        for i in chunk_indices:
-            start_idx = chunk_starts[i] * tokens_per_frame
-            end_idx = chunk_ends[i] * tokens_per_frame
+            actual_chunks = torch.min(torch.tensor(seq_chunks, device=frames.device), frames)
+            base_frames_per_chunk = frames // actual_chunks
+            extra_frames = frames % actual_chunks
 
-            chunk_out = attention(
-                q[:, start_idx:end_idx, :, :],
-                k[:, start_idx:end_idx, :, :],
-                v[:, start_idx:end_idx, :, :],
+            chunk_indices = torch.arange(actual_chunks, device=frames.device)
+            chunk_sizes = base_frames_per_chunk + (chunk_indices < extra_frames).long()
+            chunk_starts = torch.cumsum(torch.cat([torch.zeros(1, device=frames.device), chunk_sizes[:-1]]), dim=0).long()
+            chunk_ends = chunk_starts + chunk_sizes
+
+            for i in range(int(actual_chunks.item())):
+                start_frame = chunk_starts[i]
+                end_frame = chunk_ends[i]
+
+                start_idx = start_frame * tokens_per_frame
+                end_idx = end_frame * tokens_per_frame
+
+                chunk_q = q[:, start_idx:end_idx, :, :]
+                chunk_k = k[:, start_idx:end_idx, :, :]
+                chunk_v = v[:, start_idx:end_idx, :, :]
+
+                chunk_out = attention(
+                    q=chunk_q,
+                    k=chunk_k,
+                    v=chunk_v,
+                    k_lens=seq_lens,
+                    attention_mode=self.attention_mode
+                )
+                outputs.append(chunk_out)
+
+            x = torch.cat(outputs, dim=1)
+        else:
+            x = attention(
+                q=q,
+                k=k,
+                v=v,
                 k_lens=seq_lens,
                 attention_mode=self.attention_mode
             )
-            outputs.append(chunk_out)
-        x = torch.cat(outputs, dim=1)
 
-        # output
-        return self.o(x.flatten(2))
+        x = x.flatten(2)
+        return self.o(x)
     
     def normalized_attention_guidance(self, b, n, d, q, context, nag_context=None, nag_params={}):
         # NAG text attention
@@ -664,7 +730,8 @@ class WanT2VCrossAttention(WanSelfAttention):
     def forward(self, x, context, grid_sizes=None, clip_embed=None, audio_proj=None, audio_scale=1.0, 
                 num_latent_frames=21, nag_params={}, nag_context=None, is_uncond=False, rope_func="comfy", 
                 inner_t=None, inner_c=None, cross_freqs=None,
-                adapter_proj=None, adapter_attn_mask=None, ip_scale=1.0, orig_seq_len=None, lynx_x_ip=None, lynx_ip_scale=1.0, num_cond_latents=None, **kwargs):
+                adapter_proj=None, adapter_attn_mask=None, ip_scale=1.0, orig_seq_len=None,
+                lynx_x_ip=None, lynx_ip_scale=1.0, num_cond_latents=None, attn_mask=None, **kwargs):
         b, n, d = x.size(0), self.num_heads, self.head_dim
         s = x.size(1)
         # compute query
@@ -678,22 +745,35 @@ class WanT2VCrossAttention(WanSelfAttention):
         else:
             q = self.norm_q(self.q(x).to(self.norm_q.weight.dtype),num_chunks=2 if rope_func == "comfy_chunked" else 1).to(x.dtype).view(b, -1, n, d)
 
+        clip_len = clip_embed.shape[1] if clip_embed is not None else 0
+        if context is None:
+            raise ValueError("Cross attention requires text context, but none was provided.")
+
+        if clip_len > 0 and context.shape[1] >= clip_len:
+            text_context = context[:, clip_len:, :]
+        else:
+            text_context = context
+
+        if text_context.shape[1] == 0:
+            raise ValueError("Text context is empty after removing image tokens; cannot perform cross attention.")
+
         if nag_context is not None and not is_uncond:
-            x = self.normalized_attention_guidance(b, n, d, q, context, nag_context, nag_params)
+            x = self.normalized_attention_guidance(b, n, d, q, text_context, nag_context, nag_params)
         else:
             if is_longcat:
-                k = self.norm_k(self.k(context).to(self.norm_k.weight.dtype).view(b, -1, n, d)).to(x.dtype)
+                k = self.norm_k(self.k(text_context).to(self.norm_k.weight.dtype).view(b, -1, n, d)).to(x.dtype)
             else:
-                k = self.norm_k(self.k(context).to(self.norm_k.weight.dtype)).to(x.dtype).view(b, -1, n, d)
+                k = self.norm_k(self.k(text_context).to(self.norm_k.weight.dtype)).to(x.dtype).view(b, -1, n, d)
 
-            v = self.v(context).view(b, -1, n, d)
+            v = self.v(text_context).view(b, -1, n, d)
 
             #EchoShot rope
             if inner_t is not None and cross_freqs is not None and not is_uncond:
                 q = rope_apply_z(q, grid_sizes, cross_freqs, inner_t).to(q)
                 k = rope_apply_c(k, cross_freqs, inner_c).to(q)
 
-            x = attention(q, k, v, attention_mode=self.attention_mode).flatten(2)
+            attn_mode = self.attention_mode
+            x = attention(q, k, v, attention_mode=attn_mode, attn_mask=attn_mask).flatten(2)
 
         if lynx_x_ip is not None and self.ip_adapter is not None and ip_scale !=0:
             lynx_x_ip = self.ip_adapter(self, q, lynx_x_ip)
@@ -769,12 +849,36 @@ class WanI2VCrossAttention(WanSelfAttention):
         # compute query
         q = self.norm_q(self.q(x).to(self.norm_q.weight.dtype),num_chunks=2 if rope_func == "comfy_chunked" else 1).view(b, -1, n, d).to(x.dtype)
 
+        clip_len = clip_embed.shape[1] if clip_embed is not None else 0
+        if context is None:
+            raise ValueError("Cross attention requires text context, but none was provided.")
+
+        if clip_len > 0 and context.shape[1] >= clip_len:
+            text_context = context[:, clip_len:, :]
+        else:
+            text_context = context
+
+        if text_context.shape[1] == 0:
+            raise ValueError("Text context is empty after removing image tokens; cannot perform cross attention.")
+
+        clip_len = clip_embed.shape[1] if clip_embed is not None else 0
+        if context is None:
+            raise ValueError("Cross attention requires text context, but none was provided.")
+
+        if clip_len > 0 and context.shape[1] >= clip_len:
+            text_context = context[:, clip_len:, :]
+        else:
+            text_context = context
+
+        if text_context.shape[1] == 0:
+            raise ValueError("Text context is empty after removing image tokens; cannot perform cross attention.")
+
         if nag_context is not None and not is_uncond:
-            x_text = self.normalized_attention_guidance(b, n, d, q, context, nag_context, nag_params)
+            x_text = self.normalized_attention_guidance(b, n, d, q, text_context, nag_context, nag_params)
         else:
             # text attention
-            k = self.norm_k(self.k(context).to(self.norm_k.weight.dtype)).view(b, -1, n, d).to(x.dtype)
-            v = self.v(context).view(b, -1, n, d)
+            k = self.norm_k(self.k(text_context).to(self.norm_k.weight.dtype)).view(b, -1, n, d).to(x.dtype)
+            v = self.v(text_context).view(b, -1, n, d)
             x_text = attention(q, k, v, attention_mode=self.attention_mode).flatten(2)
 
         #img attention
@@ -1044,7 +1148,10 @@ class WanAttentionBlock(nn.Module):
         humo_audio_input=None, humo_audio_scale=1.0, #humo audio
         lynx_x_ip=None, lynx_ref_feature=None, lynx_ip_scale=1.0, lynx_ref_scale=1.0, #lynx
         x_ovi=None, e_ovi=None, freqs_ovi=None, context_ovi=None, seq_lens_ovi=None, grid_sizes_ovi=None,
-        num_cond_latents=None, #longcat image cond amount
+        num_cond_latents=None,
+        shot_config=None,
+        cross_attn_mask=None,
+        **extra_kwargs,
     ):
         r"""
         Args:
@@ -1067,6 +1174,7 @@ class WanAttentionBlock(nn.Module):
         B, N, C = x.shape
         T = num_latent_frames
         is_longcat = C == 4096
+        x_ip_out = x_ip
         if is_longcat:
             input_x = self.modulate(self.norm1(x.view(B, T, -1, C).to(shift_msa.dtype)), shift_msa, scale_msa, seg_idx=self.seg_idx).to(input_dtype).view(B, N, C)
         else:
@@ -1150,14 +1258,32 @@ class WanAttentionBlock(nn.Module):
             feta_scores = get_feta_scores(q, k)
         
         #self-attention
-        split_attn = (context is not None 
-                      and (context.shape[0] > 1 or (clip_embed is not None and clip_embed.shape[0] > 1)) 
+        split_attn = (context is not None
+                      and (context.shape[0] > 1 or (clip_embed is not None and clip_embed.shape[0] > 1))
                       and x.shape[0] == 1
                       and inner_t is None
                       and x_ip is None  # Don't split when using IP-Adapter
                       )
-        if split_attn and chunked_self_attention:
-            y = self.self_attn.forward_split(q, k, v, seq_lens, grid_sizes, seq_chunks)
+        if extra_kwargs:
+            log.debug(
+                "WanAttentionBlock.forward received unused kwargs: %s",
+                {k: type(v) for k, v in extra_kwargs.items()},
+            )
+
+        if split_attn:
+            seq_chunk_target = max(context.shape[0], clip_embed.shape[0] if clip_embed is not None else 0)
+            seq_chunk_target = max(int(seq_chunk_target), 1)
+            if chunked_self_attention and seq_chunks > 1:
+                seq_chunk_value = seq_chunks
+            else:
+                seq_chunk_value = seq_chunk_target
+            y = self.self_attn.forward_split(
+                q, k, v,
+                seq_lens, grid_sizes, freqs,
+                seq_chunks=seq_chunk_value,
+                current_step=current_step,
+                video_attention_split_steps=video_attention_split_steps,
+            )
         elif ref_target_masks is not None: #multi/infinite talk
             y, x_ref_attn_map = self.self_attn.forward_multitalk(q, k, v, seq_lens, grid_sizes, ref_target_masks)
         elif self.attention_mode == "radial_sage_attention":
@@ -1165,14 +1291,14 @@ class WanAttentionBlock(nn.Module):
                 if self.dense_attention_mode == "sparse_sage_attn":
                     y = self.self_attn.forward_radial(q, k, v, dense_step=True)
                 else:
-                    y = self.self_attn.forward(q, k, v, seq_lens)
+                    y = self.self_attn.forward(q, k, v, seq_lens, shot_config=shot_config)
             else:
                 y = self.self_attn.forward_radial(q, k, v, dense_step=False)
         elif self.attention_mode == "sageattn_3":
             if current_step != 0 and not last_step:
-                y = self.self_attn.forward(q, k, v, seq_lens, attention_mode_override="sageattn_3")
+                y = self.self_attn.forward(q, k, v, seq_lens, attention_mode_override="sageattn_3", shot_config=shot_config)
             else:
-                y = self.self_attn.forward(q, k, v, seq_lens, attention_mode_override="sageattn")
+                y = self.self_attn.forward(q, k, v, seq_lens, attention_mode_override="sageattn", shot_config=shot_config)
         elif x_ip is not None and self.kv_cache is None: #stand-in
             # First pass: cache IP keys/values and compute attention
             self.kv_cache = {"k_ip": k_ip.detach(), "v_ip": v_ip.detach()}
@@ -1197,7 +1323,7 @@ class WanAttentionBlock(nn.Module):
             # merge x_cond and x_noise
             y = torch.cat([x_cond, x_noise], dim=1).contiguous()
         else:
-            y = self.self_attn.forward(q, k, v, seq_lens, lynx_ref_feature=lynx_ref_feature, lynx_ref_scale=lynx_ref_scale)
+            y = self.self_attn.forward(q, k, v, seq_lens, lynx_ref_feature=lynx_ref_feature, lynx_ref_scale=lynx_ref_scale, shot_config=shot_config)
         
         if lynx_ref_feature is None and self.self_attn.ref_adapter is not None:
             lynx_ref_feature = input_x
@@ -1216,6 +1342,7 @@ class WanAttentionBlock(nn.Module):
                 y[:, : -self.cond_size],
                 y[:, -self.cond_size :],
             )
+            x_ip_out = y_ip
 
         # S2V
         if zero_timestep: 
@@ -1256,69 +1383,170 @@ class WanAttentionBlock(nn.Module):
                 if nag_context is not None:
                     raise NotImplementedError("nag_context is not supported in split_cross_attn_ffn")
                 x = self.split_cross_attn_ffn(x, context, shift_mlp, scale_mlp, gate_mlp, clip_embed, grid_sizes)
-                return x, x_ip, lynx_ref_feature, x_ovi
+                return x, x_ip_out, lynx_ref_feature, x_ovi
             else:
-                x = x + self.cross_attn(self.norm3(x.to(self.norm3.weight.dtype)).to(input_dtype), context, grid_sizes, clip_embed=clip_embed, audio_proj=audio_proj, audio_scale=audio_scale,
-                                    num_latent_frames=num_latent_frames, nag_params=nag_params, nag_context=nag_context, is_uncond=is_uncond,
-                                    rope_func=self.rope_func, inner_t=inner_t, inner_c=inner_c, cross_freqs=cross_freqs,
-                                    adapter_proj=adapter_proj, ip_scale=ip_scale, orig_seq_len=original_seq_len, lynx_x_ip=lynx_x_ip, lynx_ip_scale=lynx_ip_scale, num_cond_latents=num_cond_latents)
-                x = x.to(input_dtype)
-                # MultiTalk
-                if multitalk_audio_embedding is not None and not isinstance(self, VaceWanAttentionBlock):
-                    x_audio = self.audio_cross_attn(self.norm_x(x.to(self.norm_x.weight.dtype)).to(input_dtype), encoder_hidden_states=multitalk_audio_embedding,
-                                                shape=grid_sizes[0], x_ref_attn_map=x_ref_attn_map, human_num=human_num)
-                    x = x.add(x_audio, alpha=audio_scale)
+                x = self.cross_attn_ffn(
+                    x,
+                    context,
+                    grid_sizes,
+                    shift_mlp,
+                    scale_mlp,
+                    gate_mlp,
+                    clip_embed,
+                    audio_proj,
+                    audio_scale,
+                    num_latent_frames,
+                    nag_params,
+                    nag_context,
+                    is_uncond,
+                    multitalk_audio_embedding,
+                    x_ref_attn_map,
+                    human_num,
+                    inner_t,
+                    inner_c,
+                    cross_freqs,
+                    adapter_proj=adapter_proj,
+                    ip_scale=ip_scale,
+                    zero_timestep=zero_timestep,
+                    mtv_freqs=mtv_freqs,
+                    mtv_motion_tokens=mtv_motion_tokens,
+                    mtv_motion_rotary_emb=mtv_motion_rotary_emb,
+                    mtv_strength=mtv_strength,
+                    humo_audio_input=humo_audio_input,
+                    humo_audio_scale=humo_audio_scale,
+                    lynx_x_ip=lynx_x_ip,
+                    lynx_ip_scale=lynx_ip_scale,
+                    original_seq_len=original_seq_len,
+                    attn_mask=cross_attn_mask,
+                    input_dtype=input_dtype,
+                    num_cond_latents=num_cond_latents,
+                    is_longcat=is_longcat,
+                    num_latent_steps=T,
+                )
 
-                # MTV-Crafter Motion Attention
-                if self.use_motion_attn and mtv_motion_tokens is not None and mtv_motion_rotary_emb is not None:                
-                    x_motion = self.motion_attn(self.norm4(x), mtv_motion_tokens, mtv_motion_rotary_emb, grid_sizes, mtv_freqs)
-                    x = x.add(x_motion, alpha=mtv_strength)
+        return x, x_ip_out, lynx_ref_feature, x_ovi
 
-                # HuMo Audio Cross-Attention
-                if humo_audio_input is not None:
-                    x = self.audio_cross_attn_wrapper(x, humo_audio_input, grid_sizes, humo_audio_scale)
+    def cross_attn_ffn(
+        self,
+        x,
+        context,
+        grid_sizes,
+        shift_mlp,
+        scale_mlp,
+        gate_mlp,
+        clip_embed,
+        audio_proj,
+        audio_scale,
+        num_latent_frames,
+        nag_params,
+        nag_context,
+        is_uncond,
+        multitalk_audio_embedding,
+        x_ref_attn_map,
+        human_num,
+        inner_t,
+        inner_c,
+        cross_freqs,
+        adapter_proj,
+        ip_scale,
+        zero_timestep,
+        mtv_freqs,
+        mtv_motion_tokens,
+        mtv_motion_rotary_emb,
+        mtv_strength,
+        humo_audio_input,
+        humo_audio_scale,
+        lynx_x_ip,
+        lynx_ip_scale,
+        original_seq_len,
+        attn_mask=None,
+        input_dtype=None,
+        num_cond_latents=None,
+        is_longcat=False,
+        num_latent_steps=1,
+    ):
+        if input_dtype is None:
+            input_dtype = x.dtype
 
+        attn_input = self.norm3(x.to(self.norm3.weight.dtype)).to(input_dtype)
+        x = x + self.cross_attn(
+            attn_input,
+            context,
+            grid_sizes,
+            clip_embed=clip_embed,
+            audio_proj=audio_proj,
+            audio_scale=audio_scale,
+            num_latent_frames=num_latent_frames,
+            nag_params=nag_params,
+            nag_context=nag_context,
+            is_uncond=is_uncond,
+            rope_func=self.rope_func,
+            inner_t=inner_t,
+            inner_c=inner_c,
+            cross_freqs=cross_freqs,
+            adapter_proj=adapter_proj,
+            ip_scale=ip_scale,
+            orig_seq_len=original_seq_len,
+            lynx_x_ip=lynx_x_ip,
+            lynx_ip_scale=lynx_ip_scale,
+            num_cond_latents=num_cond_latents,
+            attn_mask=attn_mask,
+        )
+        x = x.to(input_dtype)
 
-            # ffn
-            if self.rope_func == "comfy_chunked":
-                x_ffn = self.ffn_chunked(x, shift_mlp, scale_mlp)
-            else:
-                if zero_timestep:
-                    norm2_x = self.norm2(x)
-                    parts = []
-                    for i in range(2):
-                        parts.append(norm2_x[:, self.seg_idx[i]:self.seg_idx[i + 1]] *
-                                    (1 + scale_mlp[:, i:i + 1]) + shift_mlp[:, i:i + 1])
-                    norm2_x = torch.cat(parts, dim=1)
-                    x_ffn = self.ffn(norm2_x)
-                else:
-                    if not is_longcat:
-                        mod_x = torch.addcmul(shift_mlp, self.norm2(x.to(shift_mlp.dtype)), 1 + scale_mlp)
-                    else:
-                        mod_x = torch.addcmul(shift_mlp, self.norm2(x.view(B, -1, N//T, C).float()), 1 + scale_mlp).view(B, -1, C)
-                    x_ffn = self.ffn(mod_x.to(input_dtype))
-                del shift_mlp, scale_mlp
-            
-            # gate_mlp
+        if multitalk_audio_embedding is not None and not isinstance(self, VaceWanAttentionBlock):
+            audio_norm = self.norm_x(x.to(self.norm_x.weight.dtype)).to(input_dtype)
+            x_audio = self.audio_cross_attn(
+                audio_norm,
+                encoder_hidden_states=multitalk_audio_embedding,
+                shape=grid_sizes[0],
+                x_ref_attn_map=x_ref_attn_map,
+                human_num=human_num,
+            )
+            x = x.add(x_audio, alpha=audio_scale)
+
+        if self.use_motion_attn and mtv_motion_tokens is not None and mtv_motion_rotary_emb is not None:
+            x_motion = self.motion_attn(self.norm4(x), mtv_motion_tokens, mtv_motion_rotary_emb, grid_sizes, mtv_freqs)
+            x = x.add(x_motion, alpha=mtv_strength)
+
+        if humo_audio_input is not None:
+            x = self.audio_cross_attn_wrapper(x, humo_audio_input, grid_sizes, humo_audio_scale)
+
+        if self.rope_func == "comfy_chunked":
+            x_ffn = self.ffn_chunked(x, shift_mlp, scale_mlp)
+        else:
             if zero_timestep:
-                z = []
+                norm2_x = self.norm2(x)
+                parts = []
                 for i in range(2):
-                    z.append(x_ffn[:, self.seg_idx[i]:self.seg_idx[i + 1]] * gate_mlp[:, i:i + 1])
-                x_ffn = torch.cat(z, dim=1)
-                x = x.add(x_ffn)
+                    parts.append(norm2_x[:, self.seg_idx[i]:self.seg_idx[i + 1]] * (1 + scale_mlp[:, i:i + 1]) + shift_mlp[:, i:i + 1])
+                norm2_x = torch.cat(parts, dim=1)
+                x_ffn = self.ffn(norm2_x)
             else:
                 if not is_longcat:
-                    x = x.addcmul(x_ffn.to(gate_mlp.dtype), gate_mlp).to(input_dtype)
+                    mod_x = torch.addcmul(shift_mlp, self.norm2(x.to(shift_mlp.dtype)), 1 + scale_mlp)
                 else:
-                    x = x + (gate_mlp * x_ffn.view(B, -1, N//T, C).float()).to(input_dtype).view(B, -1, C)
-            del gate_mlp
+                    latent_steps = max(int(num_latent_steps), 1)
+                    mod_norm = self.norm2(x.view(x.shape[0], -1, latent_steps, x.shape[-1]).float())
+                    mod_x = torch.addcmul(shift_mlp, mod_norm, 1 + scale_mlp).view(x.shape[0], -1, x.shape[-1])
+                x_ffn = self.ffn(mod_x.to(input_dtype))
 
-        if x_ip is not None: #stand-in
-            x_ip = x_ip.addcmul(y_ip, gate_msa_ip)
-            y_ip = self.ffn(torch.addcmul(shift_mlp_ip, self.norm2(x_ip), 1 + scale_mlp_ip))
-            x_ip = x_ip.addcmul(y_ip, gate_mlp_ip)
-        return x, x_ip, lynx_ref_feature, x_ovi
-    
+        if zero_timestep:
+            z = []
+            for i in range(2):
+                z.append(x_ffn[:, self.seg_idx[i]:self.seg_idx[i + 1]] * gate_mlp[:, i:i + 1])
+            x = x.add(torch.cat(z, dim=1))
+        else:
+            if not is_longcat:
+                x = x.addcmul(x_ffn, gate_mlp)
+            else:
+                latent_steps = max(int(num_latent_steps), 1)
+                x = x + (x_ffn.view(x.shape[0], -1, latent_steps, x.shape[-1]).float() * gate_mlp).to(input_dtype).view(x.shape[0], -1, x.shape[-1])
+
+        return x
+
+    @torch.compiler.disable()
+
     @torch.compiler.disable()
     def split_cross_attn_ffn(self, x, context, shift_mlp, scale_mlp, gate_mlp, clip_embed=None, grid_sizes=None):
         # Get number of prompts
@@ -1674,6 +1902,9 @@ class WanModel(torch.nn.Module):
                 is_ovi_audio_model=False,
                 # LongCat
                 is_longcat=False,
+                max_shots=0,
+                use_shot_embedding=False,
+                shot_embedding_init="zeros",
                 ):
         r"""
         Initialize the diffusion model backbone.
@@ -1736,6 +1967,19 @@ class WanModel(torch.nn.Module):
         self.vace_layers = vace_layers
         self.device = main_device
         self.patched_linear = False
+        self._shot_embedding_warned_missing = False
+        self._shot_embedding_notified_present = False
+        self._shot_mask_channel_warned = False
+
+        if max_shots is None:
+            max_shots = 0
+        try:
+            self.max_shots = int(max(0, max_shots))
+        except (TypeError, ValueError):
+            self.max_shots = 0
+        self.shot_embedding_init = shot_embedding_init
+        self.use_shot_embedding = bool(use_shot_embedding and self.max_shots > 0)
+        self.shot_embedding = nn.Embedding(self.max_shots, self.dim) if self.use_shot_embedding else None
 
         self.blocks_to_swap = -1
         self.offload_txt_emb = False
@@ -2226,6 +2470,11 @@ class WanModel(torch.nn.Module):
         x_ovi=None, seq_len_ovi=None, ovi_negative_text_embeds=None,
         flashvsr_LQ_latent=None, flashvsr_strength=1.0,
         num_cond_latents=None,
+        shot_indices=None,
+        shot_attention_cfg=None,
+        shot_mask_type=None,
+        text_cut_positions=None,
+        smooth_windows=None,
     ):
         r"""
         Forward pass through the diffusion model
@@ -2251,7 +2500,9 @@ class WanModel(torch.nn.Module):
         # Stand-In only used on first positive pass, then cached in kv_cache
         if is_uncond or current_step > 0: 
             standin_input = None
-        
+
+        CustomLinear.runtime_context = None
+
         # MTV Crafter motion projection
         if mtv_motion_tokens is not None:
             bs, motion_seq_len =  mtv_motion_tokens.shape[0], mtv_motion_tokens.shape[1]
@@ -2308,6 +2559,65 @@ class WanModel(torch.nn.Module):
         # params
         device = self.main_device
 
+        shot_attention_enabled = bool(shot_attention_cfg and shot_attention_cfg.get("enabled", False))
+        smooth_windows = normalize_smooth_windows(smooth_windows)
+        shot_backend = (shot_attention_cfg.get("backend", "full") if shot_attention_enabled else "full").lower()
+        token_mode = None
+        token_ratio = None
+        token_absolute = None
+        if shot_attention_enabled:
+            valid_backends = {"full", "sparse_fallback", "sparse_flash_attn"}
+            backend_aliases = {"sparse_flash": "sparse_flash_attn", "flash": "sparse_flash_attn", "sparse": "sparse_fallback", "dense": "full"}
+            shot_backend = backend_aliases.get(shot_backend, shot_backend)
+            if shot_backend not in valid_backends:
+                raise ValueError(f"Unsupported shot attention backend '{shot_backend}'. Expected one of {sorted(valid_backends)}.")
+            raw_token_value = shot_attention_cfg.get("global_token_ratio_or_number", 1.0)
+            if not isinstance(raw_token_value, (int, float)):
+                raise ValueError(f"Shot attention expected a numeric global_token_ratio_or_number value, got {type(raw_token_value).__name__} instead.")
+            raw_token_value = float(raw_token_value)
+            if raw_token_value <= 0.0:
+                raise ValueError("Shot attention requires global_token_ratio_or_number to be > 0.")
+            if shot_backend != "full" and raw_token_value <= 1.0:
+                token_mode = "ratio"
+                token_ratio = raw_token_value
+            elif shot_backend != "full":
+                if abs(raw_token_value - round(raw_token_value)) > 1e-6 or raw_token_value < 64:
+                    raise ValueError("Shot attention numeric mode expects an integer ≥ 64 when global_token_ratio_or_number > 1.")
+                token_mode = "absolute"
+                token_absolute = int(round(raw_token_value))
+            else:
+                token_mode = None
+                token_ratio = None
+                token_absolute = None
+        shot_mode = shot_attention_cfg.get("mode", "firstk") if shot_attention_enabled else "firstk"
+        if shot_attention_enabled:
+            if shot_indices is None:
+                raise ValueError("Shot attention is enabled but shot_indices are missing. Ensure WanVideoHolocineShotArgs/Holocine Prompt nodes are connected.")
+            if isinstance(shot_indices, torch.Tensor):
+                shot_indices_tensor = shot_indices.to(device=device, dtype=torch.long)
+            else:
+                shot_indices_tensor = torch.tensor(shot_indices, device=device, dtype=torch.long)
+            if shot_indices_tensor.dim() == 1:
+                shot_indices_tensor = shot_indices_tensor.unsqueeze(0)
+        else:
+            if shot_indices is not None:
+                raise ValueError("shot_indices were provided but shot attention is disabled. Make sure all nodes agree on the mode.")
+            shot_indices_tensor = None
+
+        shot_block_config = None
+        cross_attn_mask = None
+        shot_latent_cuts = None
+        spatial_tokens = None
+        shot_token_labels = None
+
+        shot_positions = None
+        if isinstance(text_cut_positions, list) and len(text_cut_positions) > 0:
+            shot_positions = text_cut_positions[0]
+        elif isinstance(text_cut_positions, dict):
+            shot_positions = text_cut_positions
+        if shot_attention_enabled and (not shot_positions or shot_positions.get("global") is None):
+            raise ValueError("Shot attention is enabled but structured prompt positions are missing. Ensure the prompt includes [global caption]/[per shot caption]/[shot cut] tags.")
+
         if freqs is not None and freqs.device != device:
            freqs = freqs.to(device)
 
@@ -2330,6 +2640,54 @@ class WanModel(torch.nn.Module):
             render_latent = torch.cat([hidden_states[:, :20], render_latent], dim=1)
 
         # patch embed
+        # Append shot mask feature (Holocine-style) when available and supported
+        mask_mode = (shot_mask_type or "none").lower()
+        valid_mask_modes = {"none", "id", "normalized", "alternating"}
+        if mask_mode not in valid_mask_modes:
+            raise ValueError(f"Shot mask mode '{mask_mode}' is not supported. Expected one of {sorted(valid_mask_modes)}.")
+
+        if isinstance(x, (list, tuple)) and len(x) > 0:
+            sample_channels = x[0].shape[0]
+            expected_in_channels = self.original_patch_embedding.weight.shape[1]
+            if mask_mode == "none" and expected_in_channels == sample_channels + 1:
+                raise ValueError(
+                    "Loaded checkpoint expects an additional shot mask channel (input channels=%d, current=%d). "
+                    "Enable mask_type (e.g. 'id') or load weights trained without the extra channel."
+                    % (expected_in_channels, sample_channels)
+                )
+        if (
+            shot_indices_tensor is not None
+            and isinstance(x, (list, tuple))
+            and len(x) > 0
+            and mask_mode != "none"
+        ):
+            if expected_in_channels == sample_channels + 1:
+                mask_values = None
+                num_shots = int(shot_indices_tensor.max().item()) + 1 if shot_indices_tensor.numel() > 0 else 0
+                shot_indices_float = shot_indices_tensor.to(x[0].dtype)
+                if mask_mode == "id":
+                    mask_values = shot_indices_float
+                elif mask_mode == "normalized":
+                    if num_shots > 1:
+                        mask_values = shot_indices_float / 20.0
+                    else:
+                        mask_values = torch.zeros_like(shot_indices_float)
+                elif mask_mode == "alternating":
+                    mask_values = (shot_indices_tensor % 2).to(x[0].dtype)
+
+                if mask_values is not None:
+                    # Expand to [B, 1, F, H, W] to concatenate per sample
+                    batch_count, latent_frames = mask_values.shape
+                    _, _, height, width = x[0].shape
+                    mask_expanded = mask_values.view(batch_count, 1, latent_frames, 1, 1).expand(batch_count, 1, latent_frames, height, width)
+                    x = [torch.cat([latent, mask_expanded[i]], dim=0) if i < batch_count else latent for i, latent in enumerate(x)]
+            else:
+                raise ValueError(
+                    "Shot mask mode '%s' requires patch embedding to accept an extra channel (expected %d, got %d). "
+                    "Set mask_type='none' or use checkpoints trained with the additional mask channel."
+                    % (mask_mode, expected_in_channels, sample_channels)
+                )
+
         if control_lora_enabled:
             self.expanded_patch_embedding.to(self.main_device)
             x = [self.expanded_patch_embedding(u.unsqueeze(0).to(torch.float32)).to(x[0].dtype) for u in x]
@@ -2367,7 +2725,82 @@ class WanModel(torch.nn.Module):
         # grid sizes and seq len
         grid_sizes = torch.stack([torch.tensor(u.shape[2:], device=device, dtype=torch.long) for u in x])
         original_grid_sizes = grid_sizes.clone()
+
+        if shot_attention_enabled:
+            batch_latents = len(x)
+            if shot_indices_tensor.shape[0] == 1 and batch_latents > 1:
+                shot_indices_tensor = shot_indices_tensor.repeat(batch_latents, 1)
+            if shot_indices_tensor.shape[0] != batch_latents:
+                raise ValueError("Shot attention: shot_indices batch size does not match the latent batch size.")
+
+            latent_frames = grid_sizes[0][0].item()
+            if shot_indices_tensor.shape[1] != latent_frames:
+                raise ValueError("Shot attention: shot_indices length does not match the latent frame count.")
+
+            spatial_tokens = int(grid_sizes[0][1].item() * grid_sizes[0][2].item())
+            shot_token_labels = shot_indices_tensor.repeat_interleave(spatial_tokens, dim=1)
+
+            if getattr(self, "shot_lora_count", 0) > 0:
+                CustomLinear.runtime_context = {
+                    "token_labels": shot_token_labels.reshape(-1).to(device),
+                    "current_step": current_step,
+                }
+
+            shot_latent_cuts = labels_to_cuts(shot_token_labels)
+
+            prefix_tokens = 0
+            if shot_attention_cfg.get("i2v_mode"):
+                prefix_tokens = spatial_tokens
+
+            if token_mode == "ratio":
+                pooled_tokens = max(1, int(math.ceil(spatial_tokens * token_ratio)))
+            elif token_mode == "absolute":
+                pooled_tokens = token_absolute
+            else:
+                pooled_tokens = spatial_tokens  # unused by sparse backends but keeps structure
+            pooled_tokens = max(1, min(spatial_tokens, pooled_tokens))
+            if shot_backend == "full":
+                shot_block_config = None
+            else:
+                shot_block_config = {
+                    "indices": shot_latent_cuts,
+                    "global_tokens": pooled_tokens,
+                    "mode": shot_mode,
+                    "backend": shot_backend,
+                    "prefix_tokens": prefix_tokens,
+                }
+                if smooth_windows is not None:
+                    shot_block_config["smooth_windows"] = smooth_windows
+                if token_mode is not None:
+                    shot_block_config["token_mode"] = token_mode
+                    if token_mode == "ratio":
+                        shot_block_config["token_ratio"] = token_ratio
+                    else:
+                        shot_block_config["token_absolute"] = token_absolute
+        else:
+            CustomLinear.runtime_context = None
+
+        if shot_attention_enabled:
+            if self.shot_embedding is None:
+                if not self._shot_embedding_warned_missing:
+                    log.info("Shot attention enabled: running without shot embedding.")
+                    self._shot_embedding_warned_missing = True
+            else:
+                if not self._shot_embedding_notified_present:
+                    log.info(f"Shot attention enabled: running with shot embedding (max_shots={self.shot_embedding.num_embeddings}).")
+                    self._shot_embedding_notified_present = True
+
         x = [u.flatten(2).transpose(1, 2) for u in x]
+        if self.shot_embedding is not None and shot_token_labels is not None:
+            embed_device = self.shot_embedding.weight.device
+            shot_ids = shot_token_labels.to(device=embed_device)
+            shot_embs = self.shot_embedding(shot_ids)
+            if shot_embs.device != x[0].device:
+                shot_embs = shot_embs.to(x[0].device)
+            if shot_embs.dtype != x[0].dtype:
+                shot_embs = shot_embs.to(x[0].dtype)
+            for batch_idx in range(len(x)):
+                x[batch_idx] = x[batch_idx] + shot_embs[batch_idx].unsqueeze(0)
         self.original_seq_len = x[0].shape[1]
         seq_lens = torch.tensor([u.size(1) for u in x], dtype=torch.int32)
         assert seq_lens.max() <= seq_len
@@ -2610,14 +3043,35 @@ class WanModel(torch.nn.Module):
             context = None
 
         clip_embed = None
+        clip_token_count = 0
         if clip_fea is not None and hasattr(self, "img_emb"):
             clip_fea = clip_fea.to(self.main_device)
             if self.offload_img_emb:
                 self.img_emb.to(self.main_device)
             clip_embed = self.img_emb(clip_fea)  # bs x 257 x dim
-            #context = torch.concat([context_clip, context], dim=1)
+            clip_token_count = clip_embed.shape[1]
+            if context is not None:
+                if clip_embed.dtype != context.dtype:
+                    clip_embed = clip_embed.to(context.dtype)
+                context = torch.cat([clip_embed, context], dim=1)
             if self.offload_img_emb:
                 self.img_emb.to(self.offload_device, non_blocking=self.use_non_blocking)
+
+        if shot_attention_enabled and shot_positions is not None and context is not None and spatial_tokens is not None:
+            try:
+                context_length = context.shape[1]
+                cross_attn_mask = build_cross_attention_mask(
+                    shot_indices_tensor,
+                    shot_positions,
+                    context_length=context_length,
+                    spatial_tokens=spatial_tokens,
+                    device=x[0].device,
+                    dtype=x[0].dtype,
+                    num_image_tokens=clip_token_count,
+                    smooth_windows=smooth_windows,
+                )
+            except Exception as exc:
+                raise ValueError(f"Failed to build cross-attention mask for shot attention: {exc}") from exc
 
         # MultiTalk
         if multitalk_audio is not None:
@@ -2833,7 +3287,9 @@ class WanModel(torch.nn.Module):
                 lynx_x_ip=lynx_x_ip,
                 lynx_ip_scale=lynx_ip_scale,
                 lynx_ref_scale=lynx_ref_scale,
-                num_cond_latents=num_cond_latents
+                num_cond_latents=num_cond_latents,
+                shot_config=shot_block_config if shot_attention_enabled else None,
+                cross_attn_mask=cross_attn_mask,
             )
             if self.audio_model is not None:
                 kwargs['e_ovi'] = e0_ovi.to(self.base_dtype)
@@ -3020,6 +3476,7 @@ class WanModel(torch.nn.Module):
        
         x = self.unpatchify(x, original_grid_sizes) # type: ignore[arg-type]
         x = [u.float() for u in x]
+        CustomLinear.runtime_context = None
         return (x, x_ovi, pred_id) if pred_id is not None else (x, x_ovi, None)
 
     def unpatchify(self, x, grid_sizes):
